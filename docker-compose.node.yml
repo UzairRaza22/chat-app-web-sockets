@@ -1,0 +1,14 @@
+services:
+  realtime:
+    build: .
+    container_name: node_realtime
+    volumes:
+      - .:/app
+    working_dir: /app
+    command: node src/server.js
+    networks:
+      - chat-app-laravel-project-stages_app-network
+
+networks:
+  chat-app-laravel-project-stages_app-network:
+    external: true
