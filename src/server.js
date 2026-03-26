@@ -12,13 +12,22 @@ const io = new Server(server, {
     cors: { origin: "*" }
 });
 
-// Middleware apply karein
+// Health check route
+app.get('/health', (req, res) => {
+    res.json({
+        status: "active",
+        active_sockets: io.engine.clientsCount,
+        timestamp: new Date().toISOString()
+    });
+});
+
+// Socket.IO authentication middleware
 io.use(authMiddleware);
 
 io.on('connection', (socket) => {
     const userId = socket.userId;
-    socket.join(userId); // Har user apne private room mein join ho jaye ga
-    console.log(`✅ User Connected: ${userId}`);
+    socket.join(userId); // Each user joins their own room
+    console.log(`✅ User Connected: ${userId} | Socket: ${socket.id}`);
 
     socket.on('disconnect', () => {
         console.log(`❌ User Disconnected: ${userId}`);
@@ -27,10 +36,10 @@ io.on('connection', (socket) => {
 
 async function startServer() {
     try {
-        await initApp(io); 
+        await initApp(io);
         const PORT = process.env.PORT || 3000;
         server.listen(PORT, '0.0.0.0', () => {
-            console.log(`🚀 Realtime Server running on port ${PORT}`);
+            console.log(`🚀 Server running on http://localhost:${PORT}`);
         });
     } catch (error) {
         console.error("Fatal startup error:", error);
