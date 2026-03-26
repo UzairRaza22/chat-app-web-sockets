@@ -1,35 +1,41 @@
-require('dotenv').config(); // Load environment variables first
+require('dotenv').config();
+const http = require('http');
+const express = require('express');
+const { Server } = require('socket.io');
 const { initApp } = require('./app');
+const { authMiddleware } = require('./middlewares/auth.middleware');
+
+const app = express();
+const server = http.createServer(app);
+
+const io = new Server(server, {
+    cors: { origin: "*" }
+});
+
+// Middleware apply karein
+io.use(authMiddleware);
+
+io.on('connection', (socket) => {
+    const userId = socket.userId;
+    socket.join(userId); // Har user apne private room mein join ho jaye ga
+    console.log(`✅ User Connected: ${userId}`);
+
+    socket.on('disconnect', () => {
+        console.log(`❌ User Disconnected: ${userId}`);
+    });
+});
 
 async function startServer() {
-  try {
-    // Bootstrap the application logic and open change streams
-    await initApp();
-    
-    console.log("Server is running. Waiting for MongoDB change events...");
-    
-    // Process remains alive due to the persistent MongoDB connection handling loops 
-    // and listeners from the watcher components internally.
-  } catch (error) {
-    console.error("Fatal error during server startup:", error);
-    process.exit(1);
-  }
+    try {
+        await initApp(io); 
+        const PORT = process.env.PORT || 3000;
+        server.listen(PORT, '0.0.0.0', () => {
+            console.log(`🚀 Realtime Server running on port ${PORT}`);
+        });
+    } catch (error) {
+        console.error("Fatal startup error:", error);
+        process.exit(1);
+    }
 }
 
-// Global unhandled promise rejection handler ensures missing 'catch' blocks
-// do not crash the service in unexpected, unlogged ways.
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
-  // Log heavily but allow gracefully reconnection/stream rebuilding to occur
-});
-
-// Global uncaught exception handler
-process.on('uncaughtException', (error) => {
-  console.error('Uncaught Exception:', error);
-  // Uncaught exceptions indicate an unsafe / unknown state
-  // Rely on orchestrators like Docker, PM2 natively tracking exits
-  process.exit(1);
-});
-
-// Start the server
 startServer();

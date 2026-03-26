@@ -1,82 +1,65 @@
 const { getDB } = require('../config/db');
+const { ObjectId } = require('mongodb');
 
-// State to track watcher status and prevent duplicates
 let isWatching = false;
-let currentChangeStream = null;
-let retryTimeout = null;
+let socketIoInstance = null;
 
-async function startMessageWatcher() {
+async function startMessageWatcher(io) {
   if (isWatching) return;
-  
+  if (io) socketIoInstance = io; 
+
   const db = getDB();
-  const collection = db.collection('messages');
+  const messagesCollection = db.collection('messages');
+  const channelsCollection = db.collection('channels');
 
-  const pipeline = [
-    {
-      $match: {
-        operationType: { $in: ['insert', 'update'] }
-      }
-    }
-  ];
-
-  console.log("Starting MongoDB change stream watcher on 'messages' collection...");
+  console.log("📡 MongoDB Watcher Started...");
   isWatching = true;
 
   try {
-    // Watch the collection using the defined pipeline
-    currentChangeStream = collection.watch(pipeline);
+    const changeStream = messagesCollection.watch([
+      { $match: { operationType: 'insert' } }
+    ], { fullDocument: 'updateLookup' });
 
-    // Event: 'change' emits when a matching change occurs via change stream
-    currentChangeStream.on('change', (change) => {
+    changeStream.on('change', async (change) => {
+      const doc = change.fullDocument;
+      const channelId = doc.channel_id || doc.channelId;
+
+      if (!channelId) {
+          console.log("⚠️ No channel_id found in message.");
+          return;
+      }
+
+      console.log(`📩 New Message in Channel: ${channelId}`);
+
       try {
-        if (change.operationType === 'insert') {
-          console.log(`New message received - ID: ${change.documentKey._id}`);
-          // Emit event to connected clients or another service
-        } else if (change.operationType === 'update') {
-          console.log(`Message updated - ID: ${change.documentKey._id}`);
-          // Handle reading states (read_by), updates, reactions here
-        }
+          // 1. Channel dhoondo aur uske members nikalo
+          const channel = await channelsCollection.findOne({ _id: new ObjectId(channelId) });
+
+          if (channel && channel.members) {
+              // 2. Har member ko message bhejo (except sender if needed)
+              channel.members.forEach(memberId => {
+                  socketIoInstance.to(memberId.toString()).emit('message_received', {
+                      id: doc._id,
+                      channelId: channelId,
+                      text: doc.text,
+                      senderId: doc.sender_id || doc.senderId,
+                      timestamp: doc.createdAt || new Date()
+                  });
+              });
+              console.log(`✅ Message broadcasted to ${channel.members.length} members.`);
+          } else {
+              console.log("❌ No members found in this channel.");
+          }
       } catch (err) {
-        console.error("Error processing change stream event:", err);
+          console.error("Error fetching channel members:", err);
       }
     });
 
-    // Event: 'error' (handles dropped connection, invalid pipeline, connection drops)
-    currentChangeStream.on('error', (error) => {
-      console.error("Change stream encountered an error:", error);
-      scheduleReconnect();
-    });
-
-    // Event: 'close' handles intentional or systemic closures
-    currentChangeStream.on('close', () => {
-      console.log("Change stream closed.");
-      scheduleReconnect();
-    });
-
   } catch (error) {
-    console.error("Failed to initialize message watcher:", error);
-    scheduleReconnect();
+    console.error("Watcher Error:", error);
+    isWatching = false;
+    setTimeout(() => startMessageWatcher(socketIoInstance), 5000);
   }
-}
-
-function scheduleReconnect() {
-  if (retryTimeout) return; // Prevent multiple overlapping timeouts
-  
-  if (currentChangeStream) {
-    currentChangeStream.removeAllListeners();
-    currentChangeStream = null;
-  }
-  
-  isWatching = false;
-  console.log("Attempting to restart watcher in 5 seconds...");
-  
-  // Reconnect logic
-  retryTimeout = setTimeout(() => {
-    retryTimeout = null;
-    startMessageWatcher().catch(err => {
-      console.error("Error during reconnect:", err);
-    });
-  }, 5000);
 }
 
 module.exports = { startMessageWatcher };

@@ -1,19 +1,17 @@
 const { connectDB } = require('./config/db');
 const { startMessageWatcher } = require('./watchers/messageWatcher');
 
-async function initApp() {
+async function initApp(io) {
   try {
-    console.log("Initializing realtime service...");
-    
-    // 1. Establish database connection
+    console.log("🛠️  Connecting to Database...");
     await connectDB();
-
-    // 2. Start message watchers (subscribing to MongoDB change streams)
-    await startMessageWatcher();
     
-    console.log("Realtime service initialized successfully.");
+    console.log("🔍 Starting Message Watcher...");
+    await startMessageWatcher(io); 
+    
+    return true;
   } catch (error) {
-    console.error("Fatal Error: Application initialization failed:", error);
+    console.error("❌ initApp Failed:", error);
     throw error;
   }
 }
