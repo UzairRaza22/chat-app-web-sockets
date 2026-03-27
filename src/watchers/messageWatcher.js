@@ -1,65 +1,54 @@
 const { getDB } = require('../config/db');
+const { emitToMembers } = require('../utils/emitToMembers');
 const { ObjectId } = require('mongodb');
 
-let isWatching = false;
 let socketIoInstance = null;
+let isWatching = false;
 
 async function startMessageWatcher(io) {
-  if (isWatching) return;
-  if (io) socketIoInstance = io; 
+    if (isWatching) return;
+    if (io) socketIoInstance = io;
 
-  const db = getDB();
-  const messagesCollection = db.collection('messages');
-  const channelsCollection = db.collection('channels');
+    const db = getDB();
+    const messagesCollection = db.collection('messages');
+    const channelsCollection = db.collection('channels');
 
-  console.log("📡 MongoDB Watcher Started...");
-  isWatching = true;
+    console.log("🔍 Starting Message Watcher...");
+    isWatching = true;
 
-  try {
-    const changeStream = messagesCollection.watch([
-      { $match: { operationType: 'insert' } }
-    ], { fullDocument: 'updateLookup' });
+    try {
+        const changeStream = messagesCollection.watch([
+            { $match: { operationType: 'insert' } }
+        ], { fullDocument: 'updateLookup' });
 
-    changeStream.on('change', async (change) => {
-      const doc = change.fullDocument;
-      const channelId = doc.channel_id || doc.channelId;
+        changeStream.on('change', async (change) => {
+            const doc = change.fullDocument;
+            if (!doc) return;
 
-      if (!channelId) {
-          console.log("⚠️ No channel_id found in message.");
-          return;
-      }
+            const channelId = typeof doc.channel_id === 'string' ? new ObjectId(doc.channel_id) : doc.channel_id;
+            const channel = await channelsCollection.findOne({ _id: channelId });
+            if (!channel) return;
 
-      console.log(`📩 New Message in Channel: ${channelId}`);
+            // channel.members is array of strings
+            const members = channel.members || [];
+            const senderId = doc.sender_id || doc.userId;
 
-      try {
-          // 1. Channel dhoondo aur uske members nikalo
-          const channel = await channelsCollection.findOne({ _id: new ObjectId(channelId) });
+            // Emit to all except sender
+            emitToMembers(socketIoInstance, members, 'message_received', {
+                id: doc._id,
+                channelId: channelId.toString(),
+                text: doc.text,
+                senderId,
+                timestamp: doc.createdAt || new Date()
+            }, senderId);
+            console.log(`📩 New message broadcasted to ${members.length} members`);
+        });
 
-          if (channel && channel.members) {
-              // 2. Har member ko message bhejo (except sender if needed)
-              channel.members.forEach(memberId => {
-                  socketIoInstance.to(memberId.toString()).emit('message_received', {
-                      id: doc._id,
-                      channelId: channelId,
-                      text: doc.text,
-                      senderId: doc.sender_id || doc.senderId,
-                      timestamp: doc.createdAt || new Date()
-                  });
-              });
-              console.log(`✅ Message broadcasted to ${channel.members.length} members.`);
-          } else {
-              console.log("❌ No members found in this channel.");
-          }
-      } catch (err) {
-          console.error("Error fetching channel members:", err);
-      }
-    });
-
-  } catch (error) {
-    console.error("Watcher Error:", error);
-    isWatching = false;
-    setTimeout(() => startMessageWatcher(socketIoInstance), 5000);
-  }
+    } catch (err) {
+        console.error("❌ Message Watcher Error:", err);
+        isWatching = false;
+        setTimeout(() => startMessageWatcher(socketIoInstance), 5000);
+    }
 }
 
 module.exports = { startMessageWatcher };
