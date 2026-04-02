@@ -1,58 +1,175 @@
+// src/watchers/workspaceWatcher.js
+
 const { getDB } = require('../config/db');
 const { emitToMembers } = require('../utils/emitToMembers');
+const { logEvent } = require('../services/eventLogger');
 
-let lastWorkspaceSnapshot = [];
-let socketIoInstance = null;
-let isWatching = false;
+let wsSnapshot = new Map();
+
+// Helper to normalize IDs as strings
+const normalize = (arr) => (arr || []).map(id => id.toString());
 
 async function startWorkspaceWatcher(io) {
-    if (isWatching) return;
-    if (io) socketIoInstance = io;
-
     const db = getDB();
-    const workspacesCollection = db.collection('workspaces');
+    const collection = db.collection('workspaces');
 
-    console.log("🔍 Starting Workspace Watcher...");
-    isWatching = true;
+    // Initial load
+    const docs = await collection.find({}).toArray();
+    docs.forEach(d => wsSnapshot.set(d._id.toString(), { ...d, user_ids: normalize(d.user_ids) }));
 
-    try {
-        const changeStream = workspacesCollection.watch([], { fullDocument: 'updateLookup' });
+    console.log("📡 Workspace Watcher: Active and Synced.");
 
-        changeStream.on('change', async (change) => {
-            const doc = change.fullDocument;
-            if (!doc) return;
+    collection.watch([], { fullDocument: 'updateLookup' })
+    .on('change', async (change) => {
+        const op = change.operationType;
+        const wsId = change.documentKey._id.toString();
+        let currentDoc = change.fullDocument || {};
+        let currentMembers = normalize(currentDoc.user_ids);
 
-            const members = doc.user_ids || [];
-            const workspaceId = doc._id.toString();
+        const prevDoc = wsSnapshot.get(wsId) || {};
+        const prevMembers = prevDoc.user_ids || [];
+        const actorId = currentDoc.updated_by?.toString() || "System";
 
-            let added = [];
-            let removed = [];
+        // INSERT → CREATED
+        if (op === 'insert') {
+            wsSnapshot.set(wsId, { ...currentDoc, user_ids: currentMembers });
+            console.log(`🆕 Workspace Created: ${currentDoc.name}`);
+            console.log(`Emitting 'workspace_created' to: ${currentMembers.join(', ')}`);
+            emitToMembers(io, currentMembers, 'workspace_created', currentDoc);
+            await logEvent({
+                entity: "workspace",
+                entityId: wsId,
+                eventType: "created",
+                actorId,
+                affectedUsers: currentMembers,
+                data: currentDoc
+            });
+        }
 
-            const prevWorkspace = lastWorkspaceSnapshot.find(w => w._id.toString() === workspaceId);
-            const prevMembers = prevWorkspace ? prevWorkspace.user_ids : [];
+        // UPDATE → UPDATED / MEMBER ADDED / MEMBER REMOVED
+        else if (op === 'update' || op === 'replace') {
 
-            // Calculate added and removed members
-            added = members.filter(m => !prevMembers.includes(m));
-            removed = prevMembers.filter(m => !members.includes(m));
+            const added = currentMembers.filter(id => !prevMembers.includes(id));
+            const removed = prevMembers.filter(id => !currentMembers.includes(id));
 
-            // Save snapshot
-            lastWorkspaceSnapshot = lastWorkspaceSnapshot.filter(w => w._id.toString() !== workspaceId);
-            lastWorkspaceSnapshot.push(doc);
-
-            if (added.length > 0 || removed.length > 0) {
-                console.log(`✅ Workspace emit: ${added.length} added, ${removed.length} removed`);
-                emitToMembers(socketIoInstance, [...added, ...removed], 'workspace_members_updated', {
-                    workspaceId,
-                    addedMembers: added,
-                    removedMembers: removed
+            // MEMBER ADDED
+            if (added.length > 0) {
+                console.log(`➕ Member(s) ${added.join(', ')} added to workspace "${currentDoc.name}" by ${actorId}`);
+                console.log(`Emitting 'workspace_member_added' to existing users: ${prevMembers.join(', ')}`);
+                emitToMembers(io, prevMembers, 'workspace_member_added', {
+                    workspaceId: wsId,
+                    addedBy: actorId,
+                    newMembers: added,
+                    message: "Members were added to the workspace"
+                });
+                console.log(`Emitting 'workspace_member_added' to added users: ${added.join(', ')}`);
+                emitToMembers(io, added, 'workspace_member_added', {
+                    workspaceId: wsId,
+                    addedBy: actorId,
+                    newMembers: added,
+                    message: "You have been added!"
+                });
+                // Emit to actor
+                if (actorId !== "System") {
+                    console.log(`Emitting 'workspace_member_added' to actor: ${actorId}`);
+                    emitToMembers(io, [actorId], 'workspace_member_added', {
+                        workspaceId: wsId,
+                        addedBy: actorId,
+                        newMembers: added,
+                        message: "You added members to the workspace"
+                    });
+                }
+                await logEvent({
+                    entity: "workspace",
+                    entityId: wsId,
+                    eventType: "member_added",
+                    actorId,
+                    affectedUsers: added,
+                    data: { added }
                 });
             }
-        });
-    } catch (err) {
-        console.error("❌ Workspace Watcher Error:", err);
-        isWatching = false;
-        setTimeout(() => startWorkspaceWatcher(socketIoInstance), 5000);
-    }
+
+            // MEMBER REMOVED
+            if (removed.length > 0) {
+                console.log(`➖ Member(s) ${removed.join(', ')} removed from workspace "${currentDoc.name}" by ${actorId}`);
+                console.log(`Emitting 'workspace_member_removed' to remaining users: ${currentMembers.join(', ')}`);
+                emitToMembers(io, currentMembers, 'workspace_member_removed', {
+                    workspaceId: wsId,
+                    removedBy: actorId,
+                    removedMembers: removed,
+                    message: "Members were removed from the workspace"
+                });
+                console.log(`Emitting 'workspace_member_removed' to removed users: ${removed.join(', ')}`);
+                emitToMembers(io, removed, 'workspace_member_removed', {
+                    workspaceId: wsId,
+                    message: "You were removed"
+                });
+                // Emit to actor
+                if (actorId !== "System") {
+                    console.log(`Emitting 'workspace_member_removed' to actor: ${actorId}`);
+                    emitToMembers(io, [actorId], 'workspace_member_removed', {
+                        workspaceId: wsId,
+                        removedBy: actorId,
+                        removedMembers: removed,
+                        message: "You removed members from the workspace"
+                    });
+                }
+                await logEvent({
+                    entity: "workspace",
+                    entityId: wsId,
+                    eventType: "member_removed",
+                    actorId,
+                    affectedUsers: removed,
+                    data: { removed }
+                });
+            }
+
+            // GENERAL UPDATE (other fields)
+            const otherUpdates = {};
+            const fieldsToExclude = ['user_ids', '_id', 'updated_by'];
+            for (const key in currentDoc) {
+                if (!fieldsToExclude.includes(key) && JSON.stringify(prevDoc[key]) !== JSON.stringify(currentDoc[key])) {
+                    otherUpdates[key] = { old: prevDoc[key], new: currentDoc[key] };
+                }
+            }
+            if (Object.keys(otherUpdates).length > 0) {
+                const changes = Object.entries(otherUpdates).map(([key, { old, new: newVal }]) => `${key}: ${JSON.stringify(old)} -> ${JSON.stringify(newVal)}`).join(', ');
+                console.log(`🔄 Workspace "${currentDoc.name}" updated by ${actorId}: ${changes}`);
+                console.log(`Emitting 'workspace_updated' to: ${currentMembers.join(', ')}`);
+                emitToMembers(io, currentMembers, 'workspace_updated', {
+                    workspaceId: wsId,
+                    data: otherUpdates
+                });
+                await logEvent({
+                    entity: "workspace",
+                    entityId: wsId,
+                    eventType: "updated",
+                    actorId,
+                    affectedUsers: currentMembers,
+                    data: otherUpdates
+                });
+            }
+
+            // Update snapshot
+            wsSnapshot.set(wsId, { ...currentDoc, user_ids: currentMembers });
+        }
+
+        // DELETE → DELETED
+        else if (op === 'delete') {
+            const workspaceName = prevDoc.name || 'Unknown';
+            console.log(`🗑️ Workspace "${workspaceName}" deleted by ${actorId}`);
+            console.log(`Emitting 'workspace_deleted' to: ${prevMembers.join(', ')}`);
+            emitToMembers(io, prevMembers, 'workspace_deleted', { workspaceId: wsId });
+            await logEvent({
+                entity: "workspace",
+                entityId: wsId,
+                eventType: "deleted",
+                actorId,
+                affectedUsers: prevMembers
+            });
+            wsSnapshot.delete(wsId);
+        }
+    });
 }
 
 module.exports = { startWorkspaceWatcher };

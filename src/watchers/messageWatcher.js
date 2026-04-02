@@ -1,54 +1,65 @@
 const { getDB } = require('../config/db');
 const { emitToMembers } = require('../utils/emitToMembers');
-const { ObjectId } = require('mongodb');
-
-let socketIoInstance = null;
-let isWatching = false;
+const { logEvent } = require('../services/eventLogger');
 
 async function startMessageWatcher(io) {
-    if (isWatching) return;
-    if (io) socketIoInstance = io;
-
     const db = getDB();
-    const messagesCollection = db.collection('messages');
-    const channelsCollection = db.collection('channels');
+    const collection = db.collection('messages');
 
-    console.log("🔍 Starting Message Watcher...");
-    isWatching = true;
+    console.log("📡 Message Watcher: Active.");
 
-    try {
-        const changeStream = messagesCollection.watch([
-            { $match: { operationType: 'insert' } }
-        ], { fullDocument: 'updateLookup' });
+    collection.watch([], { fullDocument: 'updateLookup' })
+    .on('change', async (change) => {
+        const op = change.operationType;
+        const messageId = change.documentKey._id.toString();
+        const doc = change.fullDocument || {};
+        const recipients = doc.members || []; // channel members or receivers
+        const actorId = doc.senderId?.toString() || "System";
 
-        changeStream.on('change', async (change) => {
-            const doc = change.fullDocument;
-            if (!doc) return;
+        // CREATED
+        if (op === 'insert') {
+            console.log(`🆕 Message Created: ${messageId}`);
+            emitToMembers(io, recipients, 'message_created', doc);
+            await logEvent({
+                entity: "message",
+                entityId: messageId,
+                eventType: "created",
+                actorId,
+                affectedUsers: recipients,
+                data: doc
+            });
+        }
 
-            const channelId = typeof doc.channel_id === 'string' ? new ObjectId(doc.channel_id) : doc.channel_id;
-            const channel = await channelsCollection.findOne({ _id: channelId });
-            if (!channel) return;
+        // UPDATED
+        else if (op === 'update' || op === 'replace') {
+            console.log(`✏️ Message Updated: ${messageId}`);
+            emitToMembers(io, recipients, 'message_updated', {
+                messageId,
+                data: doc
+            });
+            await logEvent({
+                entity: "message",
+                entityId: messageId,
+                eventType: "updated",
+                actorId,
+                affectedUsers: recipients,
+                data: doc
+            });
+        }
 
-            // channel.members is array of strings
-            const members = channel.members || [];
-            const senderId = doc.sender_id || doc.userId;
-
-            // Emit to all except sender
-            emitToMembers(socketIoInstance, members, 'message_received', {
-                id: doc._id,
-                channelId: channelId.toString(),
-                text: doc.text,
-                senderId,
-                timestamp: doc.createdAt || new Date()
-            }, senderId);
-            console.log(`📩 New message broadcasted to ${members.length} members`);
-        });
-
-    } catch (err) {
-        console.error("❌ Message Watcher Error:", err);
-        isWatching = false;
-        setTimeout(() => startMessageWatcher(socketIoInstance), 5000);
-    }
+        // DELETED
+        else if (op === 'delete') {
+            console.log(`🗑️ Message Deleted: ${messageId}`);
+            emitToMembers(io, recipients, 'message_deleted', { messageId });
+            await logEvent({
+                entity: "message",
+                entityId: messageId,
+                eventType: "deleted",
+                actorId,
+                affectedUsers: recipients
+            });
+        }
+    });
 }
 
 module.exports = { startMessageWatcher };

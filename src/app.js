@@ -1,31 +1,33 @@
-const { connectDB } = require('./config/db');
-const { startWorkspaceWatcher } = require('./watchers/workspaceWatcher');
-const { startTeamWatcher } = require('./watchers/teamWatcher');
-const { startChannelWatcher } = require('./watchers/channelWatcher');
-const { startMessageWatcher } = require('./watchers/messageWatcher');
+// src/app.js
+const express = require('express');
 
-async function initApp(io) {
-    try {
-        console.log("🛠️ Connecting to Database...");
-        await connectDB();
+const app = express();
+app.use(express.json());
 
-        console.log("🔍 Starting Workspace Watcher...");
-         startWorkspaceWatcher(io);
+// HTTP Auth Middleware (for REST routes)
+const httpAuthMiddleware = (req, res, next) => {
+    const token = req.headers.authorization;
+    const userId = req.headers['user-id'];
 
-        console.log("🔍 Starting Team Watcher...");
-        await startTeamWatcher(io);
-
-        console.log("🔍 Starting Channel Watcher...");
-        await startChannelWatcher(io);
-
-        console.log("🔍 Starting Message Watcher...");
-        await startMessageWatcher(io);
-
-        return true;
-    } catch (error) {
-        console.error("❌ initApp Failed:", error);
-        throw error;
+    if (!token || !userId) {
+        return res.status(401).json({ message: "Unauthorized" });
     }
-}
 
-module.exports = { initApp };
+    req.user = { id: userId.toString() };
+    next();
+};
+
+// Test Route
+app.get('/', (req, res) => res.send('✅ API Running'));
+
+// Protected Route Example
+app.get('/profile', httpAuthMiddleware, (req, res) => {
+    res.json({ userId: req.user.id, message: "Your profile data" });
+});
+
+// Example POST
+app.post('/echo', httpAuthMiddleware, (req, res) => {
+    res.json({ userId: req.user.id, body: req.body });
+});
+
+module.exports = app;

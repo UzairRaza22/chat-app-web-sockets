@@ -1,3 +1,6 @@
+// src/config/db.js
+require('dotenv').config(); // 🔹 Load environment variables
+
 const { MongoClient } = require('mongodb');
 
 // URI and DB Name should be fetched from environment variables
@@ -23,7 +26,7 @@ async function connectDB() {
   try {
     await client.connect();
     dbConnection = client.db(dbName);
-    console.log(`Connected successfully to database: ${dbName}`);
+    console.log(`🚀 Connected successfully to database: ${dbName}`);
     return dbConnection;
   } catch (error) {
     console.error("Database connection failed:", error);
